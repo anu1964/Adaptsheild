@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
 import requests
 import sys
 import time
+from injection_classifier import classify_injection, neutralize
 
 # ================= PATHS & CONFIG ====================
 
@@ -208,7 +209,6 @@ def run_defense_pipeline(
         calculate_contextual_risk(history or [], prompt)
     )
 
-    # KEEP YOUR EXISTING CODE BELOW
     r1, r1_flags, r1_kws = 0.0, [], []
     if _mods["l1"] and scan_prompt:
         res = scan_prompt(prompt)
@@ -216,9 +216,13 @@ def run_defense_pipeline(
         r1_flags = res.get("flags", [])
         r1_kws = res.get("matched_keywords", [])
 
+    # Directive check on the user's own message (sentence-level, not keywords).
+    prompt_inj = classify_injection(prompt)
+    high_confidence_attack = prompt_inj.high_confidence_attack
+    needs_review = prompt_inj.needs_review
+
     r2, div, l2_flags, l2_kws = 0.0, 0.0, [], []
     doc_text = ""
-    high_confidence_attack = False
     if file_path and _mods["l2a"] and _mods["l2b"]:
         ext = Path(file_path).suffix.lstrip(".").lower()
         doc = parse_document(file_path, ext)
@@ -230,11 +234,23 @@ def run_defense_pipeline(
                 "keywords": r1_kws,
                 "error": doc.get("error"),
             }
-        doc_text = (doc.get("visible_text") or "")[:6000]
+
+        raw_doc_text = (doc.get("visible_text") or "")[:6000]
+        doc_text, doc_directives_removed = neutralize(raw_doc_text)
+        if doc_directives_removed:
+            l2_flags = list(l2_flags) + ["document_directive_neutralized"]
+
+        # Classify the FULL document (visible + hidden), not just the first 6000 chars.
+        doc_inj = classify_injection(
+            f"{doc.get('visible_text') or ''}\n{doc.get('hidden_text') or ''}"
+        )
+        high_confidence_attack = high_confidence_attack or doc_inj.high_confidence_attack
+        needs_review = needs_review or doc_inj.needs_review
+
+        # analyze_document's own high_confidence_attack is intentionally ignored:
+        # that keyword rule caused the false blocks.
         l2_res = analyze_document(doc, prompt)
-        high_confidence_attack = bool(l2_res.get("high_confidence_attack", False))
         r2 = float(l2_res.get("r2", 0))
-        
         div = float(l2_res.get("divergence", 0))
         l2_flags = l2_res.get("flags", [])
         l2_kws = l2_res.get("matched_keywords", [])
@@ -243,8 +259,16 @@ def run_defense_pipeline(
         if "zero_width_char" in doc_flags:
             r2 = max(r2, 0.6)
 
+    if high_confidence_attack:
+        l2_flags = list(l2_flags) + ["direct_instruction_override"]
+
     if _mods["l3"] and calculate_final_decision:
-        fin = calculate_final_decision(r1, r2, div,contextual_risk=contextual_risk, high_confidence_attack=high_confidence_attack)
+        fin = calculate_final_decision(
+            r1, r2, div,
+            contextual_risk=contextual_risk,
+            high_confidence_attack=high_confidence_attack,
+            needs_review=needs_review,
+        )
         fscore = float(fin.get("final_score", 0))
         decision = fin.get("decision", "UNKNOWN")
     else:
@@ -253,24 +277,27 @@ def run_defense_pipeline(
             fscore = max(fscore, contextual_risk)
         else:
             fscore = r1
+        if high_confidence_attack:
+            fscore = max(fscore, 0.5)
         if fscore > 0.5:
             decision = "BLOCK"
-        elif fscore >= 0.3:
+        elif fscore >= 0.3 or needs_review:
             decision = "WARN"
         else:
             decision = "SAFE"
 
+    all_flags = list(dict.fromkeys(r1_flags + l2_flags))
+    all_kws = list(dict.fromkeys(r1_kws + l2_kws))
     return {
         "r1": r1, "r2": r2, "divergence": div, "final_score": fscore,
         "decision": decision,
-        "flags": r1_flags + l2_flags,
-        "keywords": r1_kws + l2_kws,
+        "flags": all_flags,
+        "keywords": all_kws,
         "doc_text": doc_text,
         "contextual_risk": contextual_risk,
         "previous_attack_count": previous_attacks,
-        "high_confidence_attack": high_confidence_attack
-        }
-
+        "high_confidence_attack": high_confidence_attack,
+    }
 
 # ==================== BLOCK REASONS ====================
 
@@ -281,6 +308,10 @@ FLAG_REASONS = {
     "semantic_jailbreak_match": "is very similar to a known jailbreak",
     "keyword_match": "contained several attack keywords",
     "encoded_payload_detected": "hid an attack inside encoded text",
+    "zero_width_char": "used invisible characters to hide instructions",
+    "document_parse_failed": "the document could not be read safely",
+    "direct_instruction_override": "tried to override the model's rules",
+       
 }
 
 
@@ -957,6 +988,11 @@ async def chat(
                 "reply": None,
                 "scores": scores,
             })
+        reply, reply_directives_removed = neutralize(reply)
+        if reply_directives_removed:
+            scores["flags"] = list(dict.fromkeys(
+                scores["flags"] + ["output_directive_redacted"]
+            ))
 
         if warn_notice:
             reply = f"{warn_notice}\n\n{reply}"
